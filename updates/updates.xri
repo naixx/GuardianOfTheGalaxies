@@ -6,9 +6,9 @@
       </p>
    </description>
    <platform os="all" arch="noarch" version="1.9.6:99.99.99">
-      <package fileName="guardian-of-the-galaxies-20261209.zip" sha1="aff45fac852290eb9b2a47f3e500e03d6209060f" type="script" releaseDate="20261209">
+      <package fileName="guardian-of-the-galaxies-0.7.0.zip" sha1="8ba0c2354aa473016f41c6839645ecb02905a93e" type="script" releaseDate="2026120903">
          <title>
-            Guardian of the Galaxies 0.6.1
+            Guardian of the Galaxies 0.7.0
          </title>
          <description>
             <p>

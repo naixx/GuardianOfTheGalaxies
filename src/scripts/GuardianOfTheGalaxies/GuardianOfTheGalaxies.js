@@ -103,7 +103,7 @@
 #endif
 
 const SSR_TITLE = "Guardian of the Galaxies";
-const SSR_VERSION = "0.6.1";
+const SSR_VERSION = "0.7.0";
 
 // ----------------------------------------------------------------------------
 // Parameters
@@ -140,6 +140,10 @@ const SSR_SMOOTH_WITHOUT_GAIA = false;
 // Query the PGC and SGA-2020 galaxy catalogs online (VizieR, the first of PixInsight's mirrors that answers);
 // false = no network, only the NGC-IC galaxies are known.
 const SSR_ONLINE_CATALOGS = true;
+// A PGC answer without a single record for a cone at least this large (deg) is taken as no answer, and the next server is asked.
+const SSR_PGC_EMPTY_MIN_DEG = 0.5;
+// A console warning when star footprints cover more than this fraction of the frame.
+const SSR_FOOTPRINT_WARN_FRACTION = 0.5;
 // PixInsight's NGC-IC catalog, next to its astrometry scripts (HyperLEDA axes and position angles).
 const SSR_NGCIC_PATH = CoreApplication.includeDirPath + "/pjsr/astrometry/NGC-IC.csv";
 // The catalogs and the Gaia query are cut to a cone: field centre, centre-to-corner distance plus this margin (deg).
@@ -224,9 +228,14 @@ function ssrPlainRecord( record, source )
  * order until one answers. SGA-2020 starts with the mirror that answered for
  * PGC and goes on with the others if that one fails; when no mirror answered
  * for PGC, SGA-2020 is not asked at all (a dead network costs one round of
- * attempts, not two). The records are converted (ssrPlainRecord) and cut to
- * the cone. One console line per catalog that answered; it says how many
- * servers failed before it (PixInsight writes its own error line for each).
+ * attempts, not two). A PGC answer without a single record for a cone of
+ * SSR_PGC_EMPTY_MIN_DEG or more is not credible (PGC covers the whole sky
+ * densely; servers have been seen to answer so): it counts as no answer from
+ * that server and the next one is asked. An empty SGA-2020 answer is accepted
+ * (that catalog does not cover the whole sky). The records are converted
+ * (ssrPlainRecord) and cut to the cone. One console line per catalog that
+ * answered; it says how many servers failed before it (PixInsight writes its
+ * own error line for each).
  * A query already made in the same script run (a library caller calling
  * twice) comes from PixInsight's query cache, which lives as long as the
  * script run.
@@ -235,7 +244,8 @@ function ssrPlainRecord( record, source )
  *           status     { pgc, sga: { mirror (address, "cache", or null), ms (all
  *                      attempts), tried (mirrors asked), received (records
  *                      before the cone cut), records, error (last error),
- *                      skipped (SGA-2020 not asked) } }
+ *                      empty (answers without records rejected), skipped
+ *                      (SGA-2020 not asked) } }
  *           attempts   mirrors asked in all }
  */
 function ssrQueryOnlineCatalogs( metadata, cone )
@@ -244,7 +254,7 @@ function ssrQueryOnlineCatalogs( metadata, cone )
    let result = { pgc: null, sga: null, status: {}, attempts: 0 };
    for ( let [ key, label, make ] of [ [ "pgc", "PGC", () => new PGCCatalog ], [ "sga", "SGA-2020", () => new SGA2020Catalog ] ] )
    {
-      let st = { mirror: null, ms: 0, tried: 0, received: 0, records: 0, error: "", skipped: false };
+      let st = { mirror: null, ms: 0, tried: 0, received: 0, records: 0, error: "", empty: 0, skipped: false };
       if ( key == "sga" && result.pgc === null )
       {
          st.skipped = true;
@@ -265,6 +275,13 @@ function ssrQueryOnlineCatalogs( metadata, cone )
          {
             catalog.objects = null;
             catalog.lastError = error.message;
+         }
+         if ( catalog.objects && key == "pgc" && catalog.objects.length == 0 && cone.radius >= SSR_PGC_EMPTY_MIN_DEG )
+         {
+            // an empty PGC answer for a large cone: not credible, ask the next server (an empty answer is never cached)
+            ++st.empty;
+            st.error = "the answer had no records (a cone of " + cone.radius.toFixed( 2 ) + " deg)";
+            continue;
          }
          if ( catalog.objects )
          {
@@ -291,10 +308,15 @@ function ssrQueryOnlineCatalogs( metadata, cone )
       result.attempts += st.tried;
       if ( result[key] !== null )
       {
-         let failed = st.tried - 1;
+         let servers = n => n + (n == 1 ? " server" : " servers"), failed = st.tried - 1 - st.empty, before = [];
+         if ( failed > 0 )
+            before.push( servers( failed ) + " did not answer" );
+         if ( st.empty > 0 )
+            before.push( servers( st.empty ) + " answered without a single record" );
          console.writeln( "<end><cbr>" + label + ": " + st.records + " galaxies from "
                           + (st.mirror == "cache" ? "the query cache of this script run" : st.mirror) + " in " + (st.ms / 1000).toFixed( 1 ) + " s"
-                          + (failed > 0 ? " (" + failed + (failed == 1 ? " server" : " servers") + " did not answer before it)" : "") );
+                          + (before.length ? " (" + before.join( " and " ) + " before it)" : "")
+                          + (key == "sga" && st.received == 0 ? " (an empty answer: SGA-2020 does not cover the whole sky)" : "") );
          // the second catalog starts with the mirror that answered
          if ( st.mirror != "cache" )
             order = [ st.mirror ].concat( order.filter( a => a != st.mirror ) );
@@ -404,9 +426,14 @@ function ssrLoadCatalogs( window, catalogRecords, onlineCatalogs )
       online.status = q.status;
       online.attempts = q.attempts;
       let line = null;
-      if ( q.pgc === null )
-         line = "no VizieR server answered for PGC (" + q.status.pgc.tried + " tried in " + (q.status.pgc.ms / 1000).toFixed( 1 ) + " s; "
-                + q.status.pgc.error + "), so SGA-2020 was not asked: only the NGC-IC galaxies are known";
+      let p = q.status.pgc;
+      if ( q.pgc === null && p.empty > 0 )
+         line = "the PGC catalog came back empty (" + p.empty + " of " + p.tried + " servers answered without a single record for a cone of "
+                + cone.radius.toFixed( 2 ) + " deg, " + (p.tried - p.empty) + " did not answer; " + (p.ms / 1000).toFixed( 1 ) + " s), so SGA-2020 was"
+                + " not asked: only the NGC-IC galaxies are known";
+      else if ( q.pgc === null )
+         line = "no VizieR server answered for PGC (" + p.tried + " tried in " + (p.ms / 1000).toFixed( 1 ) + " s; "
+                + p.error + "), so SGA-2020 was not asked: only the NGC-IC galaxies are known";
       else if ( q.sga === null )
          line = "no VizieR server answered for SGA-2020 (" + q.status.sga.tried + " tried in " + (q.status.sga.ms / 1000).toFixed( 1 ) + " s; "
                 + q.status.sga.error + "): the galaxies of SGA-2020 are missing";
@@ -543,6 +570,13 @@ function ssrArrayKind( a )
    let type = (a instanceof Float32Array) ? "Float32" : ((a instanceof Float64Array) ? "Float64"
               : Object.prototype.toString.call( a ).slice( 8, -1 ));
    return { type: type, bytes: a.BYTES_PER_ELEMENT ?? null };
+}
+
+// Whether the star radius model could not be measured and a fallback is used (the core's flag, or no valid magnitude bin).
+function ssrModelFallback( model )
+{
+   return model !== null && model !== undefined
+          && (model.fallback === true || (model.stats && model.stats.fallback === true) || model.valid === false);
 }
 
 // The non-empty strings of a possibly nested array (Gaia reports databaseFilePaths as an array of arrays).
@@ -733,6 +767,10 @@ function ssrIdentical( a, b )
  *           diffuse        { ran, note, list (the stars masked, or null), stats (of
  *                          StarshieldCore.diffuseLayer, or null), above03Px (diffuse layer
  *                          > 0.3 sigma), ms }
+ *           footprints     { step "inverse" | "diffuse", fraction (of the frame in star
+ *                          footprints: inverse w > 0, diffuse the listed stars' discs),
+ *                          discFraction (inside listed stars' discs) }, or null without
+ *                          a smooth step
  *           rows           one row per catalog object in the image (StarshieldCore.restoreLayer)
  *           stats          statistics of restoreLayer
  *           sigma          noiseSigma() of the original (channel mean)
@@ -989,6 +1027,14 @@ function ssrRestore( starlessWindow, originalWindow, options )
     * This is exact for mono and an approximation for colour (a capped pixel
     * keeps the colour of the removed light).
     */
+   // Star footprints: where the smooth step does not give the removed light back as it is (inverse: w > 0, the
+   // smooth level under the stars replaces it; diffuse: inside the discs of listed stars)
+   let footprints = null;
+   if ( inverse.ran && inverse.stats )
+      footprints = { step: "inverse", fraction: 1 - inverse.stats.wZeroFraction, discFraction: inverse.stats.invalidPx / (W * H) };
+   else if ( diffuse.ran && diffuse.stats )
+      footprints = { step: "diffuse", fraction: diffuse.stats.invalidPx / (W * H), discFraction: diffuse.stats.invalidPx / (W * H) };
+
    layerTypes.total = ssrArrayKind( total );
    t = Date.now();
    let composed;
@@ -1054,9 +1100,15 @@ function ssrRestore( starlessWindow, originalWindow, options )
                     + " (median " + noise.median.toExponential( 4 ) + ", " + noise.samples + " samples)" );
    console.writeln( (stars.source == "none" ? "** " : "") + "Stars: " + stars.note );
    if ( starModel !== null )
-      console.writeln( "Star radius model: r_cut " + SSR_MODEL_REPORT_MAGS.map( g => StarshieldCore.starCutRadius( starModel, g ).toFixed( 1 )
-                       + " px at G " + g ).join( ", " ) + " (" + starModel.knots.length + " knots from " + starModel.stats.measured
-                       + " measured stars" + (starModel.valid ? "" : "; too few stars per bin, fallback model") + ")" );
+   {
+      let rCuts = SSR_MODEL_REPORT_MAGS.map( g => StarshieldCore.starCutRadius( starModel, g ).toFixed( 1 ) + " px at G " + g ).join( ", " );
+      console.writeln( "Star radius model: r_cut " + rCuts + " (" + starModel.knots.length + " knots from " + starModel.stats.measured
+                       + " measured stars" + (ssrModelFallback( starModel ) ? "; fallback model" : "") + ")" );
+      if ( ssrModelFallback( starModel ) )
+         console.warningln( "** " + SSR_TITLE + ": the star sizes could not be measured on this frame (" + starModel.stats.measured + " of "
+                            + starModel.stats.input + " listed stars measured" + (starModel.fallbackReason ? "; " + starModel.fallbackReason : "")
+                            + "): a fallback star size model is used instead, r_cut " + rCuts + "." );
+   }
    console.writeln( "Objects in the image: " + st.processed + "; restored " + st.restored + ", nothing removed " + st.nothingRemoved
                     + ", star only " + (st.starOnly ?? 0) + ", restored with a star on them " + (st.seedStarsKept ?? 0)
                     + (st.skippedInvalid ? ", invalid " + st.skippedInvalid : "") );
@@ -1069,6 +1121,17 @@ function ssrRestore( starlessWindow, originalWindow, options )
       console.writeln( (inverse.ran ? "" : "** ") + "Inverse scheme (original minus the stars): " + inverse.note );
    else
       console.writeln( (runDiffuse && !diffuse.ran ? "** " : "") + "Restore scheme, diffuse halos: " + diffuse.note );
+   if ( footprints !== null )
+   {
+      console.writeln( "Star footprints: " + (100 * footprints.fraction).toFixed( 2 ) + "% of the frame"
+                       + (footprints.step == "inverse" ? " (there the smooth level under the stars replaces the original; inside the discs of"
+                                                         + " listed stars " + (100 * footprints.discFraction).toFixed( 2 ) + "%)"
+                                                       : " (inside the discs of listed stars: no halo light is given back there)") );
+      if ( footprints.fraction > SSR_FOOTPRINT_WARN_FRACTION )
+         console.warningln( "** " + SSR_TITLE + ": star footprints cover " + (100 * footprints.fraction).toFixed( 1 ) + "% of the frame, more than "
+                            + (100 * SSR_FOOTPRINT_WARN_FRACTION).toFixed( 0 ) + "%: little of the frame is given back as the original (a very"
+                            + " crowded field, or star sizes that could not be measured)." );
+   }
    let grown = x => x.grownRadiusEqPx ?? x.radiusEqPx;
    let largest = r.rows.filter( x => x.status == "restored" ).sort( ( a, b ) => grown( b ) - grown( a ) ).slice( 0, SSR_LIST_LARGEST );
    if ( largest.length > 0 )
@@ -1085,6 +1148,7 @@ function ssrRestore( starlessWindow, originalWindow, options )
       scheme: scheme,
       inverse: inverse,
       diffuse: diffuse,
+      footprints: footprints,
       rows: r.rows,
       stats: st,
       sigma: noise,

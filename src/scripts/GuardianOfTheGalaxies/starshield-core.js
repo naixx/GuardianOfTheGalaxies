@@ -169,29 +169,54 @@
  * pass a proper-motion / parallax criterion, filtered by the caller); stars
  * on or at a catalog galaxy are not given back.
  *
+ * Which listed stars are in the image: a catalog lists stars by a magnitude
+ * of its own band, and through another filter (narrowband above all) many of
+ * them leave nothing on the frame; others the network did not remove (it
+ * kept a saturated core). Every function that takes stars first leaves out a
+ * listed star inside the frame without removed light: no pixel within
+ * STAR_MATCH_PX of its position has S >= STAR_DETECT_SIGMA * sigma. Such a
+ * star needs no mask, and a disc there would only replace the original by a
+ * smooth level. A star outside the frame cannot be judged and is kept. The
+ * stats count the stars left out (notInImage, starsNotInImage).
+ *
  * Star params (in RESTORE_DEFAULTS):
  *   STAR_RING_SIGMA       1     ring-median threshold of the radius model
  *   STAR_R_MIN_PX         2     clamps of r_cut (STAR_R_MAX_PX is also the
- *   STAR_R_MAX_PX         50      largest ring measured and the isolation distance)
+ *   STAR_R_MAX_PX         50      largest ring measured)
  *   STAR_BIN_MAG          0.5   magnitude bin width
  *   STAR_BIN_MIN_STARS    5     bins with fewer measured stars are not used
  *   STAR_BIN_QUANTILE     0.75  per-bin statistic of the measured radii
  *   STAR_MATCH_PX         2.5   a label is a star label when its peak lies this
  *                               close to a listed star
+ *   STAR_DETECT_SIGMA     5     a listed star is in the image when S reaches
+ *                               this within STAR_MATCH_PX; 0 = keep every star
  *   STAR_ANNULUS_PX       2     annulus [r_cut, r_cut + this] for the cap level L
  *   STAR_KEEP_FACTOR      1.25  a star on the seed is kept when galaxy light
  *                               lies farther than this * r_cut from every star
  *
  * starRadiusModel(original, starless, width, height, stars, sigma, options)
- *     -> { knots, table, valid, rMin, rMax, ..., stats }
- *   Isolated listed stars (in the frame, no other star within STAR_R_MAX_PX,
- *   outside the objects' windows when options.objects are given) are measured:
- *   the radius where the ring median of S falls below STAR_RING_SIGMA. Per
+ *     -> { knots, table, valid, fallback, fallbackReason, rMin, rMax, ..., stats }
+ *   Listed stars in the image, in the frame and outside the objects' windows
+ *   (when options.objects are given) are measured: the radius where the ring
+ *   median of S falls below STAR_RING_SIGMA. Isolation is scaled to the star:
+ *   its rings are used out to the nearest other listed star in the image (at
+ *   most STAR_R_MAX_PX), and a star whose radius lies beyond that is crowded.
+ *   In a dense field this keeps every star whose neighbours lie outside its
+ *   own radius, where a fixed isolation distance would keep none. Per
  *   magnitude bin a quantile of the radii, made monotone (brighter -> not
- *   smaller), clamped. The model is plain data ({ knots, rMin, rMax } suffice).
+ *   smaller), clamped. The model is measured on the frame itself, so it
+ *   follows the filter: through a narrowband filter a star of a given
+ *   magnitude is fainter and smaller. The model is plain data ({ knots, rMin,
+ *   rMax } suffice).
+ *   No bin with STAR_BIN_MIN_STARS stars: valid false, fallback true, a reason,
+ *   and one flat knot, never STAR_R_MAX_PX: the STAR_BIN_QUANTILE quantile of
+ *   all measured radii; with none measured, of the radii where the lower
+ *   quartile over azimuth (which tolerates neighbours) falls below the
+ *   threshold; with none of those either, STAR_R_MIN_PX.
  * starCutRadius(model, mag) -> r_cut px
  *   Linear between knots, extrapolated with the slope of the two brightest
- *   knots at the bright end, flat at the faint end, clamped.
+ *   knots at the bright end, flat at the faint end, clamped; rMax for a
+ *   hand-made model without knots (starRadiusModel always gives one).
  *
  * restoreLayer(original, starless, width, height, objects, scaleArcsec, sigma,
  *     options) -> { layer, weights, rows, stats }
@@ -215,7 +240,9 @@
  *     beyond STAR_KEEP_FACTOR * r_cut of every listed star, else "star only".
  *   Where S < 0 the layer is S * W, uncapped.
  * composeFromLayer(starless, layer) -> Float32Array
- *   starless + layer; where the layer is 0 the starless sample is copied.
+ *   starless + layer, never below min(starless, 0): where the starless sample
+ *   is near 0 a negative layer (a smooth level below 0 under a star) creates
+ *   no negative sample. Where the layer is 0 the starless sample is copied.
  *
  * ---------------------------------------------------------------------------
  * Diffuse halo layer: the large smooth parts of big halos that StarNet removed
@@ -224,8 +251,12 @@
  * Params (in RESTORE_DEFAULTS):
  *   DIFFUSE_STAR_FACTOR    1.5   basic invalid disc of a listed star, in r_cut
  *   DIFFUSE_OPEN_PX        12    half-size of the opening window (px, integer)
- *   DIFFUSE_BRIGHT_RCUT_PX 10    stars with r_cut >= this get a measured extent
- *   DIFFUSE_EXTENT_MAX     6     extent profile range, in r_cut
+ *   DIFFUSE_BRIGHT_RCUT_PX 10    stars with r_cut >= this get a measured extent;
+ *                                so does a star brighter than the brightest
+ *                                knot of a measured model (r_cut extrapolated)
+ *   DIFFUSE_EXTENT_MAX     6     first extent profile range, in r_cut
+ *   DIFFUSE_EXTENT_CAP_PX  400   the range doubles up to this (px) while the
+ *                                profile still falls at its end
  *   DIFFUSE_EXTENT_SIGMA   0.2   r_ext: profile within this of its far level
  *   DIFFUSE_EXTENT_MARGIN  1.15  invalid disc at least this * r_ext
  *   DIFFUSE_LEVEL_CAP      0     1 = also the bright-star level cap (step 4)
@@ -242,7 +273,11 @@
  *   2 invalid pixels: listed stars' discs, DIFFUSE_STAR_FACTOR * r_cut, for a
  *     bright star at least DIFFUSE_EXTENT_MARGIN * r_ext, with r_ext measured
  *     where the azimuthal median profile of s settles to its far level (a
- *     bright star's wing reaches beyond any fixed multiple of r_cut).
+ *     bright star's wing reaches beyond any fixed multiple of r_cut). The
+ *     profile range grows while the profile still falls at its end, so a star
+ *     far brighter than any measured one gets its footprint from its own
+ *     profile, not from the extrapolated r_cut; a star on a flat plateau keeps
+ *     the plateau as its far level.
  *   3 grey opening of s over valid pixels on a 2x2-binned grid (a bin holds the
  *     minimum of its valid pixels), two box blurs, bilinear back to full
  *     resolution, clamp >= 0. An erosion window that is almost all invalid
@@ -282,6 +317,8 @@
  *   INVERSE_DOME_MAX_PX    3000  larger footprints are left as they are
  *   INVERSE_DOME_RING_PX   2     boundary width around a footprint (px)
  *   INVERSE_FLOOR          1     where S >= 0, B >= -max(s, 0); 0 = off
+ *   INVERSE_LIST_MIN_RCUT_PX 8   listed stars with r_cut below this get no
+ *                                disc (a star with a measured extent keeps it)
  *
  * inverseLayer(original, starless, width, height, sigma, options)
  *     -> { layer: Float32Array, stats [, smooth, weight] }
@@ -315,6 +352,14 @@
  *   So what StarNet removed that is narrower than the window and is not a
  *   listed star stays removed; everything else is the original. Combine with
  *   maxLayers(objectLayer, layer), then composeFromLayer.
+ *   Listed discs are for the stars the reconstruction cannot be trusted with:
+ *   bright ones whose wings are wider than the window. A listed star with r_cut
+ *   below INVERSE_LIST_MIN_RCUT_PX is compact, the reconstruction takes it as a
+ *   dome like any unlisted star, and a disc would only replace more of the
+ *   original by the smooth level. The threshold applies to the r_cut the
+ *   frame's own model gives, so through a narrowband filter, where stars are
+ *   small, far fewer stars get a disc. Stats: starsNotInImage,
+ *   starsBelowMinRcut, starsMasked.
  *   Known limitations: a star fainter than the level difference across its
  *   footprint on a steep galaxy slope is taken for galaxy light and comes back;
  *   the top cap of a smooth peak narrower than the window is a dome and is
@@ -898,6 +943,7 @@ var StarshieldCore = (function () {
       STAR_BIN_MIN_STARS: 5,
       STAR_BIN_QUANTILE: 0.75,
       STAR_MATCH_PX: 2.5,
+      STAR_DETECT_SIGMA: 5,
       STAR_ANNULUS_PX: 2,
       STAR_KEEP_FACTOR: 1.25,
       DIFFUSE_STAR_FACTOR: 1.5,
@@ -908,6 +954,7 @@ var StarshieldCore = (function () {
       DIFFUSE_EXTENT_MAX: 6,
       DIFFUSE_EXTENT_SIGMA: 0.2,
       DIFFUSE_EXTENT_MARGIN: 1.15,
+      DIFFUSE_EXTENT_CAP_PX: 400,
       DIFFUSE_LEVEL_CAP: 0,
       DIFFUSE_MIN_VALID: 0.1,
       INVERSE_OPEN_PX: 6,
@@ -924,7 +971,8 @@ var StarshieldCore = (function () {
       INVERSE_DOME_FILL: 1,
       INVERSE_DOME_MAX_PX: 3000,
       INVERSE_DOME_RING_PX: 2,
-      INVERSE_FLOOR: 1
+      INVERSE_FLOOR: 1,
+      INVERSE_LIST_MIN_RCUT_PX: 8
    };
 
    var MAD_TO_SIGMA = 1.4826;
@@ -1642,18 +1690,61 @@ var StarshieldCore = (function () {
 
    // Stars with finite x, y, mag, in input order, plus a coarse grid for
    // box queries. rCut is filled when a model is given.
-   function compileStars(stars, model, p) {
-      var sc = { n: 0, input: 0, invalid: 0, x: [], y: [], mag: [], src: [], rCut: [], rMax: 0, match: p.STAR_MATCH_PX, grid: {} };
+   // Whether the removed layer S = original - starless shows light at (x, y): max of S over the
+   // pixels whose centre lies within r of the position >= thr. A position outside the frame
+   // cannot be judged: true.
+   function removedLightAt(img, x, y, r, thr) {
+      var w = img.width, h = img.height;
+      if (!(x >= 0 && y >= 0 && x < w && y < h))
+         return true;
+      var j0 = Math.max(0, Math.floor(y - r - 0.5)), j1 = Math.min(h - 1, Math.ceil(y + r));
+      var i0 = Math.max(0, Math.floor(x - r - 0.5)), i1 = Math.min(w - 1, Math.ceil(x + r));
+      for (var j = j0; j <= j1; j++)
+         for (var i = i0; i <= i1; i++) {
+            var dx = i + 0.5 - x, dy = j + 0.5 - y;
+            if (dx * dx + dy * dy > r * r)
+               continue;
+            var q = j * w + i;
+            if (img.original[q] - img.starless[q] >= thr)
+               return true;
+         }
+      return false;
+   }
+
+   // The listed stars as parallel arrays with a grid. img ({ original, starless, width, height,
+   // sigma }, or null): with STAR_DETECT_SIGMA > 0 a star inside the frame without removed light
+   // within STAR_MATCH_PX (removedLightAt) is not a star of this image and is left out
+   // (notInImage). With a model: rCut per star, and extent[j] = 1 when the star needs a measured
+   // extent (r_cut >= DIFFUSE_BRIGHT_RCUT_PX, or brighter than the brightest knot of a measured
+   // model: its r_cut is extrapolated). minRcut > 0: stars with r_cut below it and no extent are
+   // left out too (belowMin).
+   function compileStars(stars, model, p, img, minRcut) {
+      var sc = { n: 0, input: 0, invalid: 0, notInImage: 0, belowMin: 0, x: [], y: [], mag: [], src: [], rCut: [], extent: [], rMax: 0, match: p.STAR_MATCH_PX, grid: {} };
       if (!stars)
          return sc;
       if (typeof stars.length !== "number")
          throw new Error("StarshieldCore: stars must be an array");
       sc.input = stars.length;
+      var thrD = img && p.STAR_DETECT_SIGMA > 0 ? p.STAR_DETECT_SIGMA * img.sigma : null;
+      var magKnot = model && model.valid !== false && model.knots && model.knots.length > 0 ? +model.knots[0].mag : -Infinity;
       for (var k = 0; k < stars.length; k++) {
          var st = stars[k], x = +st.x, y = +st.y, mag = +st.mag;
          if (!isFinite(x) || !isFinite(y) || !isFinite(mag)) {
             sc.invalid++;
             continue;
+         }
+         if (thrD !== null && !removedLightAt(img, x, y, p.STAR_MATCH_PX, thrD)) {
+            sc.notInImage++;
+            continue;
+         }
+         var r = 0, ext = 0;
+         if (model) {
+            r = starCutRadius(model, mag);
+            ext = (r >= p.DIFFUSE_BRIGHT_RCUT_PX || mag < magKnot) ? 1 : 0;
+            if (minRcut > 0 && r < minRcut && ext === 0) {
+               sc.belowMin++;
+               continue;
+            }
          }
          var j = sc.n++;
          sc.x.push(x);
@@ -1661,8 +1752,8 @@ var StarshieldCore = (function () {
          sc.mag.push(mag);
          sc.src.push(k);
          if (model) {
-            var r = starCutRadius(model, mag);
             sc.rCut.push(r);
+            sc.extent.push(ext);
             if (r > sc.rMax) sc.rMax = r;
          }
          var key = Math.floor(x / STAR_GRID_CELL) + ":" + Math.floor(y / STAR_GRID_CELL);
@@ -1707,12 +1798,13 @@ var StarshieldCore = (function () {
       return a[lo] + (a[hi] - a[lo]) * (pos - lo);
    }
 
-   // Radius at which the ring median of S = original - starless around (x, y)
-   // falls below thr. Rings: pixels whose centre lies at d in [k, k + 1), k =
-   // 0 .. kMax; ring radius = mean d of its pixels; linear interpolation
-   // between the last ring at or above thr and the first one below.
+   // Radius at which the ring statistic (the qt quantile over azimuth; 0.5 = the
+   // median) of S = original - starless around (x, y) falls below thr. Rings:
+   // pixels whose centre lies at d in [k, k + 1), k = 0 .. kMax; ring radius =
+   // mean d of its pixels; linear interpolation between the last ring at or
+   // above thr and the first one below.
    // Returns -1 when ring 0 is already below thr, kMax + 1 when no ring is.
-   function ringCrossing(original, starless, width, x, y, kMax, thr, rings) {
+   function ringCrossing(original, starless, width, x, y, kMax, thr, rings, qt) {
       var k, i, j;
       for (k = 0; k <= kMax; k++) {
          rings.v[k].length = 0;
@@ -1736,7 +1828,7 @@ var StarshieldCore = (function () {
          var n = rings.v[k].length;
          if (n === 0)
             continue;
-         var m = medianOf(rings.v[k]), rk = rings.d[k] / n;
+         var m = qt === 0.5 ? medianOf(rings.v[k]) : quantileOf(rings.v[k], qt), rk = rings.d[k] / n;
          if (m < thr) {
             if (k === 0)
                return -1;
@@ -1768,9 +1860,9 @@ var StarshieldCore = (function () {
       if (objects !== null && !(options.scaleArcsec > 0 && isFinite(options.scaleArcsec)))
          throw new Error("starRadiusModel: objects need options.scaleArcsec");
 
-      var sc = compileStars(stars, null, p);
+      var sc = compileStars(stars, null, p, { original: original, starless: starless, width: width, height: height, sigma: sigma }, 0);
       var rMaxP = p.STAR_R_MAX_PX, kMax = Math.ceil(rMaxP), thr = p.STAR_RING_SIGMA * sigma;
-      var stats = { input: sc.input, invalid: sc.invalid, edge: 0, crowded: 0, nearObject: 0, measured: 0, undetected: 0, unresolved: 0 };
+      var stats = { input: sc.input, invalid: sc.invalid, notInImage: sc.notInImage, edge: 0, crowded: 0, nearObject: 0, measured: 0, undetected: 0, unresolved: 0 };
       var wins = [];
       if (objects !== null)
          for (var q = 0; q < objects.length; q++) {
@@ -1788,19 +1880,7 @@ var StarshieldCore = (function () {
             stats.edge++;
             continue;
          }
-         var near = starsInBox(sc, x - rMaxP, y - rMaxP, x + rMaxP, y + rMaxP), crowded = false;
-         for (var t = 0; t < near.length; t++) {
-            var e = near[t];
-            if (e !== j && (sc.x[e] - x) * (sc.x[e] - x) + (sc.y[e] - y) * (sc.y[e] - y) < rMaxP * rMaxP) {
-               crowded = true;
-               break;
-            }
-         }
-         if (crowded) {
-            stats.crowded++;
-            continue;
-         }
-         var inObj = false;
+         var inObj = false, t;
          for (t = 0; t < wins.length; t++)
             if (Math.abs(Math.floor(x) - wins[t].x) <= wins[t].R && Math.abs(Math.floor(y) - wins[t].y) <= wins[t].R) {
                inObj = true;
@@ -1810,9 +1890,30 @@ var StarshieldCore = (function () {
             stats.nearObject++;
             continue;
          }
-         var r = ringCrossing(original, starless, width, x, y, kMax, thr, rings);
+         // isolation scaled to the star: its rings are used out to the nearest other listed star of
+         // this image (lim = floor of that distance; kMax when none is closer than STAR_R_MAX_PX);
+         // a star whose crossing lies beyond lim (or lim < 2) is crowded
+         var near = starsInBox(sc, x - rMaxP, y - rMaxP, x + rMaxP, y + rMaxP), dn2 = Infinity;
+         for (t = 0; t < near.length; t++) {
+            var e = near[t];
+            if (e !== j) {
+               var d2n = (sc.x[e] - x) * (sc.x[e] - x) + (sc.y[e] - y) * (sc.y[e] - y);
+               if (d2n < dn2)
+                  dn2 = d2n;
+            }
+         }
+         var lim = dn2 < rMaxP * rMaxP ? Math.floor(Math.sqrt(dn2)) : kMax;
+         if (lim < 2) {
+            stats.crowded++;
+            continue;
+         }
+         var r = ringCrossing(original, starless, width, x, y, lim, thr, rings, 0.5);
          if (r < 0) {
             stats.undetected++;
+            continue;
+         }
+         if (r > lim && lim < kMax) {
+            stats.crowded++;
             continue;
          }
          if (r > rMaxP) {
@@ -1856,17 +1957,42 @@ var StarshieldCore = (function () {
       for (t = 0; t < table.length; t++)
          if (table[t].used)
             knots.push({ mag: table[t].magKnot, r: table[t].rUsed });
-      var valid = knots.length > 0;
+      // fallback when no bin is usable (valid false, fallback true, one flat knot), never the cap:
+      // (1) the STAR_BIN_QUANTILE quantile of all measured radii; (2) none measured: per-star
+      // crossings of the lower quartile over azimuth (tolerates neighbours, no isolation) of
+      // the stars not at the edge and not near an object; (3) none of those either: STAR_R_MIN_PX
+      var valid = knots.length > 0, reason = null, all = [], allM = [];
       if (!valid && meas.length > 0) {
-         var all = [], allM = [];
          for (t = 0; t < meas.length; t++) {
             all.push(meas[t].r);
             allM.push(meas[t].mag);
          }
-         knots.push({ mag: medianOf(allM), r: clampTo(quantileOf(all, p.STAR_BIN_QUANTILE), p.STAR_R_MIN_PX, p.STAR_R_MAX_PX) });
+         reason = "no magnitude bin with " + p.STAR_BIN_MIN_STARS + " measured stars: one radius from all " + meas.length + " measured stars";
+      } else if (!valid) {
+         for (j = 0; j < sc.n; j++) {
+            var xf = sc.x[j], yf = sc.y[j], inW = false;
+            if (xf - kMax - 1 < 0 || yf - kMax - 1 < 0 || xf + kMax + 2 > width || yf + kMax + 2 > height)
+               continue;
+            for (t = 0; t < wins.length && !inW; t++)
+               inW = Math.abs(Math.floor(xf) - wins[t].x) <= wins[t].R && Math.abs(Math.floor(yf) - wins[t].y) <= wins[t].R;
+            if (inW)
+               continue;
+            var rf = ringCrossing(original, starless, width, xf, yf, kMax, thr, rings, 0.25);
+            if (rf < 0)
+               continue;
+            all.push(Math.min(rf, rMaxP));
+            allM.push(sc.mag[j]);
+         }
+         reason = all.length > 0 ? "no star measurable in isolation: one radius from the lower-quartile profiles of " + all.length + " stars"
+            : "no listed star measurable on this frame: r_cut = STAR_R_MIN_PX";
       }
+      if (!valid) {
+         var fm = allM.length ? medianOf(allM) : (sc.n ? medianOf(sc.mag) : 0);
+         knots.push({ mag: fm, r: all.length ? clampTo(quantileOf(all, p.STAR_BIN_QUANTILE), p.STAR_R_MIN_PX, p.STAR_R_MAX_PX) : p.STAR_R_MIN_PX });
+      }
+      stats.fallbackStars = reason !== null && meas.length === 0 ? all.length : 0;
       return {
-         knots: knots, table: table, valid: valid, rMin: p.STAR_R_MIN_PX, rMax: p.STAR_R_MAX_PX,
+         knots: knots, table: table, valid: valid, fallback: !valid, fallbackReason: reason, rMin: p.STAR_R_MIN_PX, rMax: p.STAR_R_MAX_PX,
          thresholdSigma: p.STAR_RING_SIGMA, binMag: p.STAR_BIN_MAG, quantile: p.STAR_BIN_QUANTILE,
          minStars: p.STAR_BIN_MIN_STARS, stats: stats
       };
@@ -1931,7 +2057,8 @@ var StarshieldCore = (function () {
       var hasStars = options.stars && options.stars.length > 0;
       if (hasStars && !options.starModel)
          throw new Error("restoreLayer: stars need options.starModel (starRadiusModel)");
-      var sc = compileStars(hasStars ? options.stars : null, hasStars ? options.starModel : null, p);
+      var sc = compileStars(hasStars ? options.stars : null, hasStars ? options.starModel : null, p,
+         { original: original, starless: starless, width: width, height: height, sigma: sigma }, 0);
       var insp = null;
       if (options.inspect === true)
          insp = function () { return true; };
@@ -2047,6 +2174,7 @@ var StarshieldCore = (function () {
          stats.starOnly = 0;
          stats.starsInput = sc.input;
          stats.starsInvalid = sc.invalid;
+         stats.starsNotInImage = sc.notInImage;
          stats.starsCut = 0;
          stats.starCaps = 0;
       }
@@ -2594,10 +2722,32 @@ var StarshieldCore = (function () {
 
    // Measured extent of a bright star for diffuseLayer step 2b: azimuthal median
    // profile m(k) of s (A, before invalid marking) in 1-px rings d in [k, k + 1)
-   // out to DIFFUSE_EXTENT_MAX * r_cut, leaving out basic-disc pixels and
-   // non-finite values. Returns { rExt, mFar, hitEnd }.
+   // out to the range end kEnd, leaving out basic-disc pixels and non-finite
+   // values (extentProfile). The range starts at DIFFUSE_EXTENT_MAX * r_cut and
+   // doubles, up to DIFFUSE_EXTENT_CAP_PX, while the profile is still falling at
+   // its end (the median of its last b rings more than DIFFUSE_EXTENT_SIGMA below
+   // the median of the b rings before them, b = max(r_cut, range / 10)) or no
+   // extent was found:
+   // an r_cut extrapolated far below the star's real size still reaches the end
+   // of its wings, and a star on a flat plateau keeps the plateau's level as its
+   // far level. Returns { rExt, mFar, hitEnd, range }; hitEnd: no extent found,
+   // or still falling at the cap.
    function starExtent(A, basic, width, height, x, y, rc, p, sigma, lb) {
-      var kEnd = Math.ceil(p.DIFFUSE_EXTENT_MAX * rc), cnt = new Int32Array(kEnd + 1), i, j, k, q;
+      var kEnd = Math.max(1, Math.ceil(p.DIFFUSE_EXTENT_MAX * rc)), cap = Math.max(kEnd, Math.ceil(p.DIFFUSE_EXTENT_CAP_PX));
+      for (;;) {
+         var e = extentProfile(A, basic, width, height, x, y, rc, p, sigma, lb, kEnd);
+         var falling = e.hitEnd || e.mPrev - e.mLast > p.DIFFUSE_EXTENT_SIGMA * sigma;
+         if (!falling || kEnd >= cap) {
+            e.hitEnd = falling;
+            e.range = kEnd;
+            return e;
+         }
+         kEnd = Math.min(cap, 2 * kEnd);
+      }
+   }
+
+   function extentProfile(A, basic, width, height, x, y, rc, p, sigma, lb, kEnd) {
+      var cnt = new Int32Array(kEnd + 1), i, j, k, q;
       var j0 = Math.max(0, Math.floor(y - kEnd)), j1 = Math.min(height - 1, Math.ceil(y + kEnd));
       var i0 = Math.max(0, Math.floor(x - kEnd)), i1 = Math.min(width - 1, Math.ceil(x + kEnd));
       for (j = j0; j <= j1; j++)
@@ -2629,11 +2779,18 @@ var StarshieldCore = (function () {
          }
          m[k] = selectMedian(vals.subarray(cnt[k], cnt[k + 1]), n);
       }
-      var far = [];
-      for (k = Math.max(0, kEnd - Math.ceil(rc)); k < kEnd; k++)
-         if (m[k] === m[k])
+      // m_far = median of m over the last ceil(r_cut) rings; for the growth test (starExtent) m_last
+      // and m_prev = medians over the last b rings and the b rings before them, b = max(ceil(r_cut),
+      // ceil(kEnd / 10)) (NaN when empty)
+      var rcI = Math.max(1, Math.ceil(rc)), bI = Math.max(rcI, Math.ceil(kEnd / 10)), far = [], last = [], prev = [];
+      for (k = Math.max(0, kEnd - 2 * bI); k < kEnd; k++) {
+         if (m[k] !== m[k])
+            continue;
+         if (k >= kEnd - rcI)
             far.push(m[k]);
-      var mFar = far.length ? medianOf(far) : 0;
+         (k >= kEnd - bI ? last : prev).push(m[k]);
+      }
+      var mFar = far.length ? medianOf(far) : 0, mPrev = prev.length ? medianOf(prev) : NaN, mLast = last.length ? medianOf(last) : NaN;
       var lim = mFar + p.DIFFUSE_EXTENT_SIGMA * sigma, span = Math.ceil(rc / 2);
       for (k = Math.ceil(p.DIFFUSE_STAR_FACTOR * rc); k < kEnd; k++) {
          if (!(m[k] <= lim))
@@ -2645,13 +2802,13 @@ var StarshieldCore = (function () {
                break;
             }
          if (stays)
-            return { rExt: k, mFar: mFar, hitEnd: false };
+            return { rExt: k, mFar: mFar, mPrev: mPrev, mLast: mLast, hitEnd: false };
       }
-      return { rExt: kEnd, mFar: mFar, hitEnd: true };
+      return { rExt: kEnd, mFar: mFar, mPrev: mPrev, mLast: mLast, hitEnd: true };
    }
 
    // Input checks shared by diffuseLayer and inverseLayer; returns { p, sc, nPix }.
-   function layerSetup(name, original, starless, width, height, sigma, options, keys) {
+   function layerSetup(name, original, starless, width, height, sigma, options, keys, inverse) {
       for (var ok in options)
          if (Object.prototype.hasOwnProperty.call(options, ok) && keys.indexOf(ok) < 0)
             throw new Error(name + ": unknown option '" + ok + "'");
@@ -2665,7 +2822,8 @@ var StarshieldCore = (function () {
       var hasStars = options.stars && options.stars.length > 0;
       if (hasStars && !options.starModel)
          throw new Error(name + ": stars need options.starModel (starRadiusModel)");
-      return { p: p, sc: compileStars(hasStars ? options.stars : null, hasStars ? options.starModel : null, p), nPix: nPix };
+      var img = { original: original, starless: starless, width: width, height: height, sigma: sigma };
+      return { p: p, sc: compileStars(hasStars ? options.stars : null, hasStars ? options.starModel : null, p, img, inverse ? p.INVERSE_LIST_MIN_RCUT_PX : 0), nPix: nPix };
    }
 
    // s = 3x3 box mean of S = original - starless (frame edges replicated), row by row through
@@ -2737,12 +2895,12 @@ var StarshieldCore = (function () {
       // pixels are skipped); none -> the range end. Invalid disc: max(basic, MARGIN * r_ext).
       for (t = 0; t < sc.n; t++) {
          var rcx = sc.rCut[t];
-         if (!(rcx >= p.DIFFUSE_BRIGHT_RCUT_PX))
+         if (sc.extent[t] !== 1)
             continue;
          var ext = starExtent(A, basic, width, height, sc.x[t], sc.y[t], rcx, p, sigma, lb);
          if (p.DIFFUSE_EXTENT_MARGIN * ext.rExt > rInv[t])
             rInv[t] = p.DIFFUSE_EXTENT_MARGIN * ext.rExt;
-         extents.push({ x: sc.x[t], y: sc.y[t], mag: sc.mag[t], rCut: rcx, rExt: ext.rExt, mFarSigma: ext.mFar / sigma, hitEnd: ext.hitEnd, rInvalid: rInv[t] });
+         extents.push({ x: sc.x[t], y: sc.y[t], mag: sc.mag[t], rCut: rcx, rExt: ext.rExt, range: ext.range, mFarSigma: ext.mFar / sigma, hitEnd: ext.hitEnd, rInvalid: rInv[t] });
       }
       basic = null;
       // 2c invalid: within the star's invalid disc
@@ -2917,7 +3075,7 @@ var StarshieldCore = (function () {
       return {
          layer: A,
          stats: {
-            starsInput: sc.input, starsInvalid: sc.invalid, invalidPx: sm.invalid, openBins: sm.Rg, blurBins: sm.Rbg,
+            starsInput: sc.input, starsInvalid: sc.invalid, starsNotInImage: sc.notInImage, starsMasked: sc.n, invalidPx: sm.invalid, openBins: sm.Rg, blurBins: sm.Rbg,
             extents: sm.extents, brightCaps: capRows, supportPx: support, fraction: support / nPix,
             maxSigma: mx / sigma, maxX: mq >= 0 ? mq % width : null, maxY: mq >= 0 ? Math.floor(mq / width) : null
          }
@@ -2927,7 +3085,7 @@ var StarshieldCore = (function () {
    // Inverse scheme: keep the original everywhere and take from StarNet only the stars.
    function inverseLayer(original, starless, width, height, sigma, options) {
       options = options || {};
-      var su = layerSetup("inverseLayer", original, starless, width, height, sigma, options, ["overrides", "stars", "starModel", "returnParts"]);
+      var su = layerSetup("inverseLayer", original, starless, width, height, sigma, options, ["overrides", "stars", "starModel", "returnParts"], true);
       var p = su.p, sc = su.sc, nPix = su.nPix, i, j, q;
       var rec = p.INVERSE_RECONSTRUCT === 1, fromOpen = !rec && p.INVERSE_E_FROM_OPENING === 1;
       var tm = {}, tPrev = Date.now();
@@ -3348,7 +3506,8 @@ var StarshieldCore = (function () {
          layer: s,
          stats: {
             reconstruct: rec, timingMs: tm, discsFilled: discFilled, discsWithoutRing: discEmpty, domes: dome,
-            floorPx: nFloor, floorMaxSigma: floorMax / sigma, starsInput: sc.input, starsInvalid: sc.invalid, invalidPx: sm.invalid, openBins: sm.Rg, blurBins: rec ? 0 : sm.Rbg,
+            floorPx: nFloor, floorMaxSigma: floorMax / sigma, starsInput: sc.input, starsInvalid: sc.invalid, starsNotInImage: sc.notInImage,
+            starsBelowMinRcut: sc.belowMin, starsMasked: sc.n, invalidPx: sm.invalid, openBins: sm.Rg, blurBins: rec ? 0 : sm.Rbg,
             extents: sm.extents, wZeroPx: nW0, wPartPx: nPix - nW0 - nW1, wOnePx: nW1,
             wZeroFraction: nW0 / nPix, wPartFraction: (nPix - nW0 - nW1) / nPix, wOneFraction: nW1 / nPix,
             negativePx: nNeg, nonFinitePx: nBad, nonZeroPx: nonZero,
@@ -3498,7 +3657,9 @@ var StarshieldCore = (function () {
       return out;
    }
 
-   // starless + layer; where the layer is 0 the starless sample is copied
+   // starless + layer, never below min(starless, 0): a negative layer (the smooth level under a
+   // star below 0 where the starless sample is itself near 0) creates no negative sample. Where
+   // the layer is 0 the starless sample is copied.
    function composeFromLayer(starless, layer) {
       if (!starless || typeof starless.length !== "number")
          throw new Error("composeFromLayer: starless must be an array of samples");
@@ -3506,8 +3667,13 @@ var StarshieldCore = (function () {
       checkPixels("composeFromLayer", "layer", layer, n);
       var out = new Float32Array(n);
       for (var q = 0; q < n; q++) {
-         var v = layer[q];
-         out[q] = v === 0 ? starless[q] : starless[q] + v;
+         var v = layer[q], a = starless[q];
+         if (v === 0)
+            out[q] = a;
+         else {
+            var o = a + v, lo = a < 0 ? a : 0;
+            out[q] = o < lo ? lo : o;
+         }
       }
       return out;
    }
@@ -3528,7 +3694,7 @@ var StarshieldCore = (function () {
    }
 
    return {
-      version: "0.13.1",
+      version: "0.14.0",
       DEFAULTS: DEFAULTS,
       RESTORE_DEFAULTS: RESTORE_DEFAULTS,
       NGCIC_TYPES: ["Galaxy", "Galaxy pair", "Galaxy triplet"],

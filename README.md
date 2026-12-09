@@ -7,6 +7,28 @@ the halos of large ones. This script compares the starless image with the
 original and returns everything that is not a star: the result is the original
 image minus the stars.
 
+The pictures show what is missing from the image after StarNet2 alone, and
+after this script: only the stars should be there.
+
+Small galaxies:
+
+![Small galaxies: the original, what StarNet2 removed, what is removed after the script](images/m84-small-galaxies.jpg)
+
+Halos stay intact as well. Outside the footprints of the stars the result is
+the original image, pixel for pixel, so the faint outer parts of galaxies are
+not dimmed or patched:
+
+![Halo of a galaxy: the original, what StarNet2 removed, what is removed after the script](images/m84-halo.jpg)
+
+![Tidal tail of a galaxy: the original, what StarNet2 removed, what is removed after the script](images/m84-disturbed.jpg)
+
+StarNet2 works in tiles and sometimes takes rectangular patches out of a
+large halo. They come back too:
+
+![Rectangular patches in a large halo: the original, what StarNet2 removed, what is removed after the script](images/m84-patches.jpg)
+
+![A rectangular patch next to a large galaxy: the original, what StarNet2 removed, what is removed after the script](images/m84-patches-2.jpg)
+
 ## Requirements
 
 - PixInsight 1.9 (tested on 1.9.6, Windows).
@@ -43,7 +65,8 @@ stars only.
 
 ## Limits
 
-- Tested on monochrome linear frames at about 2 arcsec/pixel.
+- Tested on monochrome linear frames at about 2 arcsec/pixel: galaxy fields,
+  a reflection nebula and a narrowband frame of a dense star field.
 - A faint star sitting on the steep slope of a bright galaxy may stay in the
   image.
 - Stars fainter than the Gaia database limit are recognised by shape only.
