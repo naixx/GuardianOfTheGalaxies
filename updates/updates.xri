@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xri version="1.0">
+   <description>
+      <p>
+         Guardian of the Galaxies: a script that gives galaxies back after star removal.
+      </p>
+   </description>
+   <platform os="all" arch="noarch" version="1.9.6:99.99.99">
+      <package fileName="guardian-of-the-galaxies-20261209.zip" sha1="aff45fac852290eb9b2a47f3e500e03d6209060f" type="script" releaseDate="20261209">
+         <title>
+            Guardian of the Galaxies 0.6.1
+         </title>
+         <description>
+            <p>
+               Gives back what star removal without a mask took from galaxies: the result is the
+               original image minus the stars. Script &gt; Utilities &gt; Guardian of the Galaxies.
+            </p>
+            <p>
+               Needs a plate-solved image, a local Gaia DR3 database and internet access for the
+               galaxy catalogues.
+            </p>
+         </description>
+      </package>
+   </platform>
+</xri>

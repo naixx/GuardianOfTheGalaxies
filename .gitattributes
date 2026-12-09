@@ -1,0 +1,3 @@
+# No end-of-line conversion: the update package is built from these files and
+# its checksum must not depend on the machine that checked them out.
+* -text
